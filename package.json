@@ -1,0 +1,41 @@
+{
+  "name": "shai-hulud-v2-scanner",
+  "version": "2.0.0",
+  "description": "High-precision forensic auditing tool for detecting Shai-Hulud 2.0 npm supply chain attacks",
+  "main": "src/scanner.js",
+  "bin": {
+    "shai-hulud-scanner": "./src/scanner.js"
+  },
+  "scripts": {
+    "scan": "node src/scanner.js",
+    "scan:full": "node src/scanner.js --full-scan",
+    "scan:deep": "node src/scanner.js --deep",
+    "update-fallbacks": "node update-fallbacks.js",
+    "test": "node src/scanner.js . --verbose"
+  },
+  "keywords": [
+    "security",
+    "npm",
+    "supply-chain",
+    "malware",
+    "scanner",
+    "shai-hulud",
+    "forensic",
+    "audit",
+    "vulnerability",
+    "detection"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=14.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/your-repo/shai-hulud-v2-scanner"
+  },
+  "bugs": {
+    "url": "https://github.com/your-repo/shai-hulud-v2-scanner/issues"
+  },
+  "homepage": "https://github.com/your-repo/shai-hulud-v2-scanner#readme"
+}
