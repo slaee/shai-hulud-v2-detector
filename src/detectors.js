@@ -1,31 +1,35 @@
 /**
  * Detection modules for various Shai-Hulud 2.0 attack indicators
+ * NOTE: This module is deprecated - use behavioral-analyzer.js and scanner.js instead
  */
 
 const fs = require('fs');
 const path = require('path');
 const {
-  COMPROMISED_PACKAGES,
-  MALICIOUS_SCRIPTS,
-  SUSPICIOUS_SCRIPT_PATTERNS,
-  TRUFFLEHOG_PATTERNS,
-  SHA1HULUD_PATTERNS,
-  ENV_EXFILTRATION_PATTERNS,
-  SUSPICIOUS_NETWORK_PATTERNS
-} = require('./compromised-packages');
+  FORENSIC_FILES,
+  WILDCARD_FILE_PATTERNS,
+  BEHAVIORAL_INDICATORS,
+  COMPROMISED_PACKAGE_PATTERNS,
+} = require('./ioc-data');
+
+// Derive patterns from ioc-data
+const MALICIOUS_SCRIPTS = Array.from(FORENSIC_FILES);
+const SUSPICIOUS_SCRIPT_PATTERNS = BEHAVIORAL_INDICATORS.HIGH_CONFIDENCE.REMOTE_CODE_EXEC;
+const TRUFFLEHOG_PATTERNS = ['trufflehog', 'trufflesecurity', 'credential-scan', 'secret-scan'];
+const SHA1HULUD_PATTERNS = ['sha1hulud', 'shai-hulud', 'shai_hulud', 'SHA1HULUD'];
+const ENV_EXFILTRATION_PATTERNS = BEHAVIORAL_INDICATORS.MEDIUM_CONFIDENCE.CREDENTIAL_ACCESS;
+const SUSPICIOUS_NETWORK_PATTERNS = BEHAVIORAL_INDICATORS.MEDIUM_CONFIDENCE.INSECURE_NETWORK;
 
 /**
  * Check if a package is in the compromised packages list
+ * NOTE: This function only checks pattern matching - use scanner.js isCompromisedPackage for full IOC check
  * @param {string} packageName - Package name to check
  * @returns {boolean}
  */
 function isCompromisedPackage(packageName) {
   // Normalize package name (handle scoped packages)
   const normalizedName = packageName.toLowerCase().trim();
-  return COMPROMISED_PACKAGES.some(pkg => 
-    pkg.toLowerCase() === normalizedName ||
-    normalizedName.startsWith(pkg.toLowerCase() + '@')
-  );
+  return COMPROMISED_PACKAGE_PATTERNS.some(pattern => pattern.test(normalizedName));
 }
 
 /**

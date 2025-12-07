@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 
 /**
- * Shai-Hulud 2.0 High-Precision Scanner
+ * Shai-Hulud 2.0 High-Precision Scanner (Optimized)
  * 
  * Advanced forensic auditing tool for detecting Shai-Hulud 2.0 npm supply chain attacks.
  * Features:
- * - Dynamic IOC fetching from Wiz Research and community feeds
+ * - Dynamic IOC fetching from gensecaihq authoritative database
+ * - Parallel async directory scanning for maximum speed
+ * - Pre-compiled regex patterns and fast string matching
  * - Behavioral heuristics for install script analysis
  * - File hash verification against known malicious hashes
- * - Symlink and path traversal protection
- * - Resource limits (memory, time, file count)
  * - System cache scanning (npm, yarn, pnpm, nvm)
  * - Monorepo and workspace support
  * - SARIF output for CI/CD integration
@@ -18,13 +18,18 @@
  * Sources: 
  * - https://www.netskope.com/blog/shai-hulud-2-0-aggressive-automated-one-of-fastest-spreading-npm-supply-chain-attacks-ever-observed
  * - https://www.wiz.io/blog/shai-hulud-2-0-ongoing-supply-chain-attack-on-npm-ecosystem
- * - https://github.com/CyberDracula/shai-hulud-2-scanner
+ * - https://github.com/gensecaihq/Shai-Hulud-2.0-Detector
  */
 
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
+
+// Parallel scan configuration
+const PARALLEL_BATCH_SIZE = 64;  // Number of directories to scan in parallel
+const MAX_CONCURRENT_READS = 32; // Max concurrent file reads
 
 // Import modules
 const { findLockfiles, parseLockfile, parsePackageJson } = require('./lockfile-parsers');
@@ -33,7 +38,6 @@ const { fetchAllIOCs } = require('./ioc-fetcher');
 const { analyzePackageScripts, analyzeSourceFile, detectObfuscation } = require('./behavioral-analyzer');
 const {
   initScanResources,
-  checkResourceLimits,
   incrementFilesScanned,
   isPathSafe,
   isFileSafe,
@@ -49,11 +53,11 @@ const {
   KNOWN_MALICIOUS_HASHES,
   COMPROMISED_PACKAGE_PATTERNS,
   CACHE_PATHS,
-  RESOURCE_LIMITS,
   SEVERITY,
   FINDING_TYPES,
+  LEGITIMATE_SECURITY_REFERENCES,
 } = require('./ioc-data');
-const { COMPROMISED_PACKAGES } = require('./compromised-packages');
+// Static COMPROMISED_PACKAGES removed - using dynamic IOC data only
 
 // ANSI color codes
 const colors = {
@@ -71,6 +75,34 @@ const colors = {
   bgGreen: '\x1b[42m',
   bgYellow: '\x1b[43m',
 };
+
+// Pre-compile regex patterns for faster matching
+const JS_FILE_REGEX = /\.(js|mjs|cjs)$/;
+const YAML_FILE_REGEX = /\.ya?ml$/i;
+
+// Fast string prefixes for quick rejection before regex (optimization)
+const SECURITY_REF_QUICK_CHECKS = [
+  'gensecaihq', 'shai-hulud', 'Shai-Hulud', 'DataDog', 'datadog', 
+  'wiz-sec', 'AikidoSec', 'aikido', 'ReversingLabs', 'socket.dev',
+  'StepSecurity', 'helixguard', 'securitylabs', 'blog.aikido',
+  'security-research', 'threat-intel', 'ioc'
+];
+
+// Basic allowlist check to reduce false positives from legitimate research references
+function isLegitimateSecurityReference(text = '') {
+  // Quick rejection: check if any prefix exists before running regex
+  let hasPrefix = false;
+  for (let i = 0; i < SECURITY_REF_QUICK_CHECKS.length; i++) {
+    if (text.indexOf(SECURITY_REF_QUICK_CHECKS[i]) !== -1) {
+      hasPrefix = true;
+      break;
+    }
+  }
+  if (!hasPrefix) return false;
+  
+  // Full regex check only if quick check passed
+  return LEGITIMATE_SECURITY_REFERENCES.some(pattern => pattern.test(text));
+}
 
 // ASCII Banner
 const banner = `
@@ -93,6 +125,15 @@ ${colors.cyan}╔═════════════════════
 let isShuttingDown = false;
 let partialFindings = [];
 let scanOptions = {};
+
+// Default directories to skip during traversal (hoisted for performance)
+const DEFAULT_SKIP_DIRS = new Set([
+  '.git', '.cache', '.svn', '.hg',           // VCS
+  'dist', 'build', 'out', '.output',         // Build outputs
+  '.next', '.nuxt', '.svelte-kit',           // Framework build dirs
+  '.turbo', '.parcel-cache', '.vite',        // Build tool caches
+  'coverage', '__pycache__', '.pytest_cache' // Test/Python caches
+]);
 
 // Graceful shutdown handler
 function setupGracefulShutdown() {
@@ -149,29 +190,101 @@ function getSystemCachePaths() {
 
 /**
  * Check if package name matches compromised patterns
+ * @param {string} packageName - Package name to check
+ * @param {string} version - Package version (optional)
+ * @param {Object} iocData - Dynamic IOC data from fetcher
+ * @returns {Object|boolean} Match result with details or false
  */
-function isCompromisedPackage(packageName, dynamicIOCs) {
-  // Check static list
-  if (COMPROMISED_PACKAGES.includes(packageName)) return true;
+function isCompromisedPackage(packageName, version, iocData) {
+  // Check dynamic IOCs with version matching (primary source)
+  if (iocData && iocData.packages && iocData.packages.has(packageName)) {
+    const details = iocData.packageDetails ? iocData.packageDetails.get(packageName) : null;
+    if (details && details.affectedVersions && details.affectedVersions.length > 0 && version) {
+      // Check if the installed version matches any affected version
+      if (details.affectedVersions.includes(version)) {
+        return { match: true, source: 'dynamic', severity: details.severity, affectedVersions: details.affectedVersions };
+      }
+      // Package is known but this version may be clean
+      return false;
+    }
+    // No version info, flag as compromised
+    return { match: true, source: 'dynamic', severity: details?.severity || 'critical' };
+  }
   
-  // Check dynamic IOCs
-  if (dynamicIOCs && dynamicIOCs.has(packageName)) return true;
-  
-  // Check pattern matches
+  // Check pattern matches (fallback for typosquatting variants)
   for (const pattern of COMPROMISED_PACKAGE_PATTERNS) {
-    if (pattern.test(packageName)) return true;
+    if (pattern.test(packageName)) {
+      return { match: true, source: 'pattern', pattern: pattern.toString() };
+    }
   }
   
   return false;
 }
 
+// Dynamic indicators loaded from remote source
+let dynamicIndicators = {
+  maliciousFiles: new Set(),
+  maliciousWorkflows: [],
+  fileHashes: {},
+  gitHubIndicators: {},
+  runnerPaths: [],
+  credentialPaths: [],
+};
+
 /**
- * Check for forensic file matches
+ * Initialize dynamic indicators from IOC data
+ */
+function initDynamicIndicators(indicators) {
+  if (!indicators) return;
+  
+  // Malicious files
+  if (indicators.maliciousFiles) {
+    dynamicIndicators.maliciousFiles = new Set(indicators.maliciousFiles);
+  }
+  
+  // Malicious workflows (convert to regex patterns)
+  if (indicators.maliciousWorkflows) {
+    dynamicIndicators.maliciousWorkflows = indicators.maliciousWorkflows.map(wf => {
+      if (wf.includes('*')) {
+        // Convert glob to regex
+        const pattern = wf.replace(/\./g, '\\.').replace(/\*/g, '.*');
+        return new RegExp(pattern.replace('.github/workflows/', ''), 'i');
+      }
+      return wf.replace('.github/workflows/', '');
+    });
+  }
+  
+  // File hashes
+  if (indicators.fileHashes) {
+    dynamicIndicators.fileHashes = indicators.fileHashes;
+  }
+  
+  // GitHub indicators
+  if (indicators.gitHubIndicators) {
+    dynamicIndicators.gitHubIndicators = indicators.gitHubIndicators;
+  }
+  
+  // Runner and credential paths
+  if (indicators.runnerPaths) {
+    dynamicIndicators.runnerPaths = indicators.runnerPaths;
+  }
+  if (indicators.credentialPaths) {
+    dynamicIndicators.credentialPaths = indicators.credentialPaths;
+  }
+}
+
+/**
+ * Check for forensic file matches (static + dynamic)
  */
 function checkForensicMatch(filename) {
-  // Exact match
+  // Static exact match
   if (FORENSIC_FILES.has(filename)) {
-    return { match: true, type: 'exact' };
+    return { match: true, type: 'exact', source: 'static' };
+  }
+  
+  // Dynamic exact match from remote IOCs
+  if (dynamicIndicators.maliciousFiles.has(filename)) {
+    return { match: true, type: 'exact', source: 'dynamic' };
   }
   
   // Wildcard match
@@ -185,18 +298,23 @@ function checkForensicMatch(filename) {
 }
 
 /**
- * Check for malicious workflow files
+ * Check file hash against known malicious hashes (static + dynamic)
  */
-function checkMaliciousWorkflow(filename) {
-  // Exact match
-  if (MALICIOUS_WORKFLOW_FILES.has(filename)) {
-    return { match: true, type: 'exact' };
+function checkMaliciousHash(hash, filename) {
+  // Static hash check
+  if (KNOWN_MALICIOUS_HASHES.has(hash)) {
+    return { match: true, source: 'static' };
   }
   
-  // Pattern match
-  for (const pattern of MALICIOUS_WORKFLOW_PATTERNS) {
-    if (pattern.test(filename)) {
-      return { match: true, type: 'pattern', pattern: pattern.toString() };
+  // Dynamic hash check from remote IOCs
+  if (dynamicIndicators.fileHashes) {
+    for (const [file, hashes] of Object.entries(dynamicIndicators.fileHashes)) {
+      if (hashes.sha256) {
+        const sha256List = Array.isArray(hashes.sha256) ? hashes.sha256 : [hashes.sha256];
+        if (sha256List.includes(hash)) {
+          return { match: true, source: 'dynamic', matchedFile: file };
+        }
+      }
     }
   }
   
@@ -204,63 +322,166 @@ function checkMaliciousWorkflow(filename) {
 }
 
 /**
- * Scan a directory recursively
+ * Check for malicious workflow files (static + dynamic)
  */
-function scanDirectory(dir, options = {}, dynamicIOCs = null, rootDir = null) {
+function checkMaliciousWorkflow(filename) {
+  // Static exact match
+  if (MALICIOUS_WORKFLOW_FILES.has(filename)) {
+    return { match: true, type: 'exact', source: 'static' };
+  }
+  
+  // Dynamic workflow match
+  for (const wf of dynamicIndicators.maliciousWorkflows) {
+    if (typeof wf === 'string') {
+      if (filename === wf) {
+        return { match: true, type: 'exact', source: 'dynamic' };
+      }
+    } else if (wf instanceof RegExp) {
+      if (wf.test(filename)) {
+        return { match: true, type: 'pattern', pattern: wf.toString(), source: 'dynamic' };
+      }
+    }
+  }
+  
+  // Static pattern match
+  for (const pattern of MALICIOUS_WORKFLOW_PATTERNS) {
+    if (pattern.test(filename)) {
+      return { match: true, type: 'pattern', pattern: pattern.toString(), source: 'static' };
+    }
+  }
+  
+  return { match: false };
+}
+
+/**
+ * Check workflow content for GitHub indicators from dynamic IOCs
+ */
+function checkGitHubIndicators(content) {
+  const findings = [];
+  const gi = dynamicIndicators.gitHubIndicators;
+  
+  if (!gi || Object.keys(gi).length === 0) return findings;
+  
+  // Check for runner name pattern
+  if (gi.runnerName && new RegExp(gi.runnerName, 'i').test(content)) {
+    findings.push({
+      indicator: 'runnerName',
+      value: gi.runnerName,
+      message: `Suspicious runner name "${gi.runnerName}" detected`,
+    });
+  }
+  
+  // Check for repo description pattern
+  if (gi.repoDescription && content.includes(gi.repoDescription)) {
+    findings.push({
+      indicator: 'repoDescription',
+      value: gi.repoDescription,
+      message: `Known malicious repo description pattern detected`,
+    });
+  }
+  
+  // Check for workflow trigger pattern
+  if (gi.workflowTrigger && content.includes(gi.workflowTrigger)) {
+    findings.push({
+      indicator: 'workflowTrigger',
+      value: gi.workflowTrigger,
+      message: `Suspicious workflow trigger "${gi.workflowTrigger}" detected`,
+    });
+  }
+  
+  return findings;
+}
+
+/**
+ * Scan a directory recursively (async parallel optimized)
+ */
+async function scanDirectory(startDir, options = {}, iocData = null, rootDir = null) {
   const {
-    depth = 0,
-    maxDepth = RESOURCE_LIMITS.maxDepth,
-    deep = false,
+    maxDepth = Infinity,
+    deep = true,
     verbose = false,
     scanCache = false,
   } = options;
   
-  rootDir = rootDir || dir;
+  rootDir = rootDir || startDir;
   const findings = [];
+  const ignoreDirs = options.ignoreDirs || [];
+  const skipDirsSet = new Set([...DEFAULT_SKIP_DIRS, ...ignoreDirs]);
   
-  // Check resource limits
-  const limitCheck = checkResourceLimits();
-  if (limitCheck) {
-    console.log(`${colors.yellow}⚠ Resource limit reached: ${limitCheck.type}${colors.reset}`);
-    return findings;
+  // Use async BFS with batched parallel processing
+  let currentLevel = [{ dir: startDir, depth: 0 }];
+  
+  while (currentLevel.length && !isShuttingDown) {
+    const nextLevel = [];
+    
+    // Process directories in parallel batches
+    for (let i = 0; i < currentLevel.length; i += PARALLEL_BATCH_SIZE) {
+      if (isShuttingDown) break;
+      
+      const batch = currentLevel.slice(i, i + PARALLEL_BATCH_SIZE);
+      const batchPromises = batch.map(({ dir, depth }) => 
+        processSingleDirectory(dir, depth, maxDepth, rootDir, skipDirsSet, deep, verbose, scanCache, iocData, findings, nextLevel)
+      );
+      
+      await Promise.all(batchPromises);
+    }
+    
+    currentLevel = nextLevel;
   }
   
-  // Check depth
-  if (depth > maxDepth) return findings;
+  partialFindings.push(...findings);
+  return findings;
+}
+
+/**
+ * Process a single directory (optimized for parallel execution)
+ */
+async function processSingleDirectory(dir, depth, maxDepth, rootDir, skipDirsSet, deep, verbose, scanCache, iocData, findings, nextLevel) {
+  if (depth > maxDepth || isShuttingDown) return;
   
-  // Check path safety
   const pathCheck = isPathSafe(dir, rootDir);
   if (!pathCheck.safe) {
     if (verbose) {
       console.log(`${colors.dim}Skipping unsafe path: ${dir} (${pathCheck.reason})${colors.reset}`);
     }
-    return findings;
+    return;
   }
   
-  // Scan lockfiles in this directory
-  const lockfiles = findLockfiles(dir);
+  if (verbose) {
+    console.log(`${colors.dim}Scanning: ${dir}${colors.reset}`);
+  }
   
+  // Scan lockfiles in this directory (sync for simplicity, usually few files)
+  const lockfiles = findLockfiles(dir);
   for (const lockfile of lockfiles) {
     if (verbose) {
-      console.log(`${colors.dim}  Scanning: ${lockfile.path}${colors.reset}`);
+      console.log(`${colors.dim}  Parsing: ${lockfile.path}${colors.reset}`);
     }
-    
     const parsed = parseLockfile(lockfile.path, lockfile.type);
     
     // Check for compromised packages
     if (parsed.dependencies) {
-      for (const [name, info] of Object.entries(parsed.dependencies)) {
-        if (isCompromisedPackage(name, dynamicIOCs)) {
+      const depEntries = Object.entries(parsed.dependencies);
+      for (let i = 0; i < depEntries.length; i++) {
+        const [name, info] = depEntries[i];
+        const version = info.version || 'unknown';
+        const compromised = isCompromisedPackage(name, version, iocData);
+        if (compromised && compromised.match) {
+          if (verbose) {
+            console.log(`${colors.red}  [!] Compromised package: ${name}@${version}${colors.reset}`);
+          }
           findings.push({
             type: FINDING_TYPES.LOCKFILE_HIT,
-            severity: SEVERITY.CRITICAL,
+            severity: compromised.severity === 'high' ? SEVERITY.HIGH : SEVERITY.CRITICAL,
             package: name,
-            version: info.version || 'unknown',
+            version,
             file: lockfile.path,
             lockfileType: lockfile.type,
             location: scanCache ? 'cache' : 'project',
-            message: `Compromised package "${name}" found in ${lockfile.type}`,
+            message: `Compromised package "${name}@${version}" found in ${lockfile.type}`,
             indicators: ['LOCKFILE_HIT', 'COMPROMISED_PACKAGE'],
+            source: compromised.source,
+            affectedVersions: compromised.affectedVersions,
           });
         }
       }
@@ -269,270 +490,386 @@ function scanDirectory(dir, options = {}, dynamicIOCs = null, rootDir = null) {
     // Check for suspicious scripts in package.json
     if (lockfile.type === 'package.json' && parsed.scripts) {
       const scriptFindings = analyzePackageScripts(parsed.scripts, lockfile.path);
-      findings.push(...scriptFindings);
+      for (let i = 0; i < scriptFindings.length; i++) {
+        findings.push(scriptFindings[i]);
+      }
     }
   }
   
-  // Scan for malicious files
+  // Read directory entries
+  let entries;
   try {
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    
-    for (const entry of entries) {
-      if (isShuttingDown) break;
-      
-      const fullPath = path.join(dir, entry.name);
-      incrementFilesScanned();
-      
-      // Skip certain directories
-      if (entry.isDirectory()) {
-        // Default skip dirs: version control, caches, build outputs
-        const defaultSkipDirs = [
-          '.git', '.cache', '.svn', '.hg',           // VCS
-          'dist', 'build', 'out', '.output',         // Build outputs
-          '.next', '.nuxt', '.svelte-kit',           // Framework build dirs
-          '.turbo', '.parcel-cache', '.vite',        // Build tool caches
-          'coverage', '__pycache__', '.pytest_cache' // Test/Python caches
-        ];
-        const skipDirs = [...defaultSkipDirs, ...(options.ignoreDirs || [])];
-        if (skipDirs.includes(entry.name)) continue;
-        
-        // Handle node_modules
-        if (entry.name === 'node_modules') {
-          if (deep) {
-            findings.push(...scanDirectory(fullPath, { ...options, depth: depth + 1 }, dynamicIOCs, rootDir));
-          } else {
-            // Quick scan of node_modules for forensic files only
-            findings.push(...quickScanNodeModules(fullPath, rootDir, verbose));
-          }
-          continue;
-        }
-        
-        // Handle .github/workflows
-        if (entry.name === '.github') {
-          findings.push(...scanGitHubDir(fullPath, rootDir, verbose));
-          continue;
-        }
-        
-        // Recurse into subdirectory
-        findings.push(...scanDirectory(fullPath, { ...options, depth: depth + 1 }, dynamicIOCs, rootDir));
-        continue;
-      }
-      
-      // Check file safety
-      const fileCheck = isFileSafe(fullPath, rootDir);
-      if (!fileCheck.safe) {
-        if (verbose) {
-          console.log(`${colors.dim}Skipping unsafe file: ${fullPath} (${fileCheck.reason})${colors.reset}`);
-        }
-        continue;
-      }
-      
-      // Check for forensic file matches
-      const forensicMatch = checkForensicMatch(entry.name);
-      if (forensicMatch.match) {
-        findings.push({
-          type: forensicMatch.type === 'exact' ? FINDING_TYPES.FORENSIC_MATCH : FINDING_TYPES.WILDCARD_MATCH,
-          severity: SEVERITY.CRITICAL,
-          file: fullPath,
-          filename: entry.name,
-          matchType: forensicMatch.type,
-          pattern: forensicMatch.pattern,
-          message: `Malicious file detected: "${entry.name}"`,
-          indicators: [forensicMatch.type === 'exact' ? 'FORENSIC_MATCH' : 'WILDCARD_MATCH'],
-        });
-        
-        // Calculate hash for forensic evidence
-        const hash = calculateFileHash(fullPath);
-        if (hash) {
-          findings[findings.length - 1].sha256 = hash;
-          
-          // Check against known malicious hashes
-          if (KNOWN_MALICIOUS_HASHES.has(hash)) {
-            findings[findings.length - 1].type = FINDING_TYPES.HASH_MATCH;
-            findings[findings.length - 1].indicators.push('HASH_MATCH');
-          }
-        }
-      }
-      
-      // Deep analysis of JS files if enabled
-      if (deep && /\.(js|mjs|cjs)$/.test(entry.name)) {
-        try {
-          const content = fs.readFileSync(fullPath, 'utf-8');
-          
-          // Analyze source file
-          const sourceFindings = analyzeSourceFile(content, fullPath);
-          findings.push(...sourceFindings);
-          
-          // Check for obfuscation
-          const obfuscation = detectObfuscation(content);
-          if (obfuscation && obfuscation.isObfuscated) {
-            findings.push({
-              type: FINDING_TYPES.BEHAVIORAL_HIGH,
-              severity: obfuscation.severity,
-              file: fullPath,
-              category: 'OBFUSCATION',
-              score: obfuscation.score,
-              indicators: obfuscation.indicators,
-              message: `Heavily obfuscated code detected (score: ${obfuscation.score})`,
-            });
-          }
-        } catch (e) {
-          // Ignore read errors
-        }
-      }
-    }
+    entries = await fsp.readdir(dir, { withFileTypes: true });
   } catch (error) {
     if (verbose) {
-      console.log(`${colors.dim}Error scanning ${dir}: ${error.message}${colors.reset}`);
+      console.log(`${colors.dim}Error reading ${dir}: ${error.message}${colors.reset}`);
+    }
+    return;
+  }
+  
+  // Separate directories and files for optimized processing
+  const dirs = [];
+  const files = [];
+  const jsFiles = [];
+  
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.isDirectory()) {
+      dirs.push(entry);
+    } else {
+      files.push(entry);
+      if (deep && JS_FILE_REGEX.test(entry.name)) {
+        jsFiles.push(entry);
+      }
     }
   }
   
-  // Store partial findings for graceful shutdown
-  partialFindings.push(...findings);
+  // Process directories
+  for (let i = 0; i < dirs.length; i++) {
+    const entry = dirs[i];
+    const entryName = entry.name;
+    
+    if (skipDirsSet.has(entryName)) continue;
+    
+    const fullPath = path.join(dir, entryName);
+    incrementFilesScanned();
+    
+    if (entryName === 'node_modules') {
+      if (verbose) {
+        console.log(`${colors.cyan}  Entering node_modules: ${fullPath}${colors.reset}`);
+      }
+      if (deep) {
+        nextLevel.push({ dir: fullPath, depth: depth + 1 });
+      } else {
+        const nmFindings = await quickScanNodeModulesAsync(fullPath, rootDir, verbose);
+        for (let j = 0; j < nmFindings.length; j++) {
+          findings.push(nmFindings[j]);
+        }
+      }
+      continue;
+    }
+    
+    if (entryName === '.github') {
+      if (verbose) {
+        console.log(`${colors.cyan}  Scanning .github: ${fullPath}${colors.reset}`);
+      }
+      const ghFindings = await scanGitHubDirAsync(fullPath, rootDir, verbose);
+      for (let j = 0; j < ghFindings.length; j++) {
+        findings.push(ghFindings[j]);
+      }
+      continue;
+    }
+    
+    nextLevel.push({ dir: fullPath, depth: depth + 1 });
+  }
   
-  return findings;
+  // Process files in parallel batches
+  const filePromises = [];
+  for (let i = 0; i < files.length; i++) {
+    const entry = files[i];
+    const fullPath = path.join(dir, entry.name);
+    incrementFilesScanned();
+    
+    const fileCheck = isFileSafe(fullPath, rootDir);
+    if (!fileCheck.safe) {
+      if (verbose) {
+        console.log(`${colors.dim}Skipping unsafe file: ${fullPath} (${fileCheck.reason})${colors.reset}`);
+      }
+      continue;
+    }
+    
+    // Check forensic match (fast, sync)
+    const forensicMatch = checkForensicMatch(entry.name);
+    if (forensicMatch.match && !isLegitimateSecurityReference(fullPath)) {
+      if (verbose) {
+        console.log(`${colors.red}  [!] Forensic match: ${entry.name}${colors.reset}`);
+      }
+      const finding = {
+        type: forensicMatch.type === 'exact' ? FINDING_TYPES.FORENSIC_MATCH : FINDING_TYPES.WILDCARD_MATCH,
+        severity: SEVERITY.CRITICAL,
+        file: fullPath,
+        filename: entry.name,
+        matchType: forensicMatch.type,
+        pattern: forensicMatch.pattern,
+        message: `Malicious file detected: "${entry.name}"`,
+        indicators: [forensicMatch.type === 'exact' ? 'FORENSIC_MATCH' : 'WILDCARD_MATCH'],
+      };
+      
+      // Hash calculation (sync, only for matched files)
+      const hash = calculateFileHash(fullPath);
+      if (hash) {
+        finding.sha256 = hash;
+        const hashMatch = checkMaliciousHash(hash, entry.name);
+        if (hashMatch.match) {
+          finding.type = FINDING_TYPES.HASH_MATCH;
+          finding.indicators.push('HASH_MATCH');
+          if (hashMatch.matchedFile) {
+            finding.matchedFile = hashMatch.matchedFile;
+          }
+        }
+      }
+      
+      findings.push(finding);
+    }
+  }
+  
+  // Process JS files in parallel for deep analysis
+  if (deep && jsFiles.length > 0) {
+    if (verbose && jsFiles.length > 10) {
+      console.log(`${colors.dim}  Analyzing ${jsFiles.length} JS files...${colors.reset}`);
+    }
+    const jsPromises = [];
+    for (let i = 0; i < jsFiles.length; i += MAX_CONCURRENT_READS) {
+      const batch = jsFiles.slice(i, i + MAX_CONCURRENT_READS);
+      const batchPromises = batch.map(entry => analyzeJsFileAsync(path.join(dir, entry.name), findings, verbose));
+      jsPromises.push(Promise.all(batchPromises));
+    }
+    await Promise.all(jsPromises);
+  }
 }
 
 /**
- * Quick scan of node_modules for forensic files only (faster)
+ * Analyze JS file asynchronously
  */
-function quickScanNodeModules(nodeModulesPath, rootDir, verbose) {
+async function analyzeJsFileAsync(fullPath, findings, verbose = false) {
+  try {
+    const content = await fsp.readFile(fullPath, 'utf-8');
+    
+    const sourceFindings = analyzeSourceFile(content, fullPath);
+    for (let i = 0; i < sourceFindings.length; i++) {
+      if (verbose) {
+        console.log(`${colors.yellow}  [!] Behavioral finding in: ${fullPath}${colors.reset}`);
+      }
+      findings.push(sourceFindings[i]);
+    }
+    
+    const obfuscation = detectObfuscation(content);
+    if (obfuscation && obfuscation.isObfuscated) {
+      if (verbose) {
+        console.log(`${colors.red}  [!] Obfuscated code: ${fullPath} (score: ${obfuscation.score})${colors.reset}`);
+      }
+      findings.push({
+        type: FINDING_TYPES.BEHAVIORAL_HIGH,
+        severity: obfuscation.severity,
+        file: fullPath,
+        category: 'OBFUSCATION',
+        score: obfuscation.score,
+        indicators: obfuscation.indicators,
+        message: `Heavily obfuscated code detected (score: ${obfuscation.score})`,
+      });
+    }
+  } catch (e) {
+    // Ignore read errors
+  }
+}
+
+/**
+ * Quick scan of node_modules for forensic files only (async parallel optimized)
+ */
+async function quickScanNodeModulesAsync(nodeModulesPath, rootDir, verbose) {
   const findings = [];
   const maxDepth = 5;
   
-  const scan = (dir, depth) => {
-    if (depth > maxDepth || isShuttingDown) return;
+  if (verbose) {
+    console.log(`${colors.dim}  Quick scanning node_modules: ${nodeModulesPath}${colors.reset}`);
+  }
+  
+  let currentLevel = [{ dir: nodeModulesPath, depth: 0 }];
+  
+  while (currentLevel.length && !isShuttingDown) {
+    const nextLevel = [];
     
-    try {
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
+    // Process in parallel batches
+    for (let i = 0; i < currentLevel.length; i += PARALLEL_BATCH_SIZE) {
+      const batch = currentLevel.slice(i, i + PARALLEL_BATCH_SIZE);
       
-      for (const entry of entries) {
-        const fullPath = path.join(dir, entry.name);
-        incrementFilesScanned();
+      const batchPromises = batch.map(async ({ dir, depth }) => {
+        if (depth > maxDepth) return;
         
-        if (entry.isDirectory()) {
-          if (entry.name !== '.git' && entry.name !== '.cache') {
-            scan(fullPath, depth + 1);
-          }
-        } else {
-          // Check for forensic matches
-          const forensicMatch = checkForensicMatch(entry.name);
-          if (forensicMatch.match) {
-            findings.push({
-              type: forensicMatch.type === 'exact' ? FINDING_TYPES.FORENSIC_MATCH : FINDING_TYPES.WILDCARD_MATCH,
-              severity: SEVERITY.CRITICAL,
-              file: fullPath,
-              filename: entry.name,
-              matchType: forensicMatch.type,
-              message: `Malicious file in node_modules: "${entry.name}"`,
-              indicators: [forensicMatch.type === 'exact' ? 'FORENSIC_MATCH' : 'WILDCARD_MATCH'],
-            });
-          }
-        }
-      }
-    } catch (error) {
-      // Ignore errors
-    }
-  };
-  
-  scan(nodeModulesPath, 0);
-  return findings;
-}
-
-/**
- * Scan .github directory for malicious workflows
- */
-function scanGitHubDir(githubPath, rootDir, verbose) {
-  const findings = [];
-  const workflowsPath = path.join(githubPath, 'workflows');
-  
-  if (!fs.existsSync(workflowsPath)) return findings;
-  
-  try {
-    const entries = fs.readdirSync(workflowsPath, { withFileTypes: true });
-    
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      
-      const fullPath = path.join(workflowsPath, entry.name);
-      incrementFilesScanned();
-      
-      // Check for malicious workflow files
-      const workflowMatch = checkMaliciousWorkflow(entry.name);
-      if (workflowMatch.match) {
-        findings.push({
-          type: FINDING_TYPES.MALICIOUS_WORKFLOW,
-          severity: SEVERITY.CRITICAL,
-          file: fullPath,
-          filename: entry.name,
-          matchType: workflowMatch.type,
-          message: `Malicious GitHub workflow detected: "${entry.name}"`,
-          indicators: ['MALICIOUS_WORKFLOW', 'PERSISTENCE'],
-        });
-      }
-      
-      // Scan workflow content for suspicious patterns
-      if (/\.ya?ml$/i.test(entry.name)) {
+        let entries;
         try {
-          const content = fs.readFileSync(fullPath, 'utf-8');
+          entries = await fsp.readdir(dir, { withFileTypes: true });
+        } catch (error) {
+          return;
+        }
+        
+        for (let j = 0; j < entries.length; j++) {
+          const entry = entries[j];
+          const fullPath = path.join(dir, entry.name);
+          incrementFilesScanned();
           
-          // Check for self-hosted runner abuse
-          if (/self-hosted/i.test(content)) {
-            if (/sha1hulud/i.test(content) || /shai-?hulud/i.test(content)) {
+          if (entry.isDirectory()) {
+            if (entry.name !== '.git' && entry.name !== '.cache') {
+              nextLevel.push({ dir: fullPath, depth: depth + 1 });
+            }
+          } else {
+            const forensicMatch = checkForensicMatch(entry.name);
+            if (forensicMatch.match && !isLegitimateSecurityReference(fullPath)) {
+              if (verbose) {
+                console.log(`${colors.red}  [!] Forensic match in node_modules: ${entry.name}${colors.reset}`);
+              }
               findings.push({
-                type: FINDING_TYPES.SUSPICIOUS_RUNNER,
+                type: forensicMatch.type === 'exact' ? FINDING_TYPES.FORENSIC_MATCH : FINDING_TYPES.WILDCARD_MATCH,
                 severity: SEVERITY.CRITICAL,
                 file: fullPath,
                 filename: entry.name,
-                message: 'Suspicious self-hosted runner configuration (SHA1HULUD)',
-                indicators: ['SUSPICIOUS_RUNNER', 'SHA1HULUD', 'PERSISTENCE'],
+                matchType: forensicMatch.type,
+                message: `Malicious file in node_modules: "${entry.name}"`,
+                indicators: [forensicMatch.type === 'exact' ? 'FORENSIC_MATCH' : 'WILDCARD_MATCH'],
               });
             }
           }
-          
-          // Check for TruffleHog references
-          if (/trufflehog/i.test(content)) {
-            findings.push({
-              type: FINDING_TYPES.BEHAVIORAL_HIGH,
-              severity: SEVERITY.CRITICAL,
-              file: fullPath,
-              filename: entry.name,
-              category: 'TRUFFLEHOG',
-              message: 'TruffleHog credential scanning detected in workflow',
-              indicators: ['TRUFFLEHOG', 'CREDENTIAL_THEFT'],
-            });
-          }
-          
-          // Check for secrets exfiltration
-          if (/\$\{\{\s*secrets\./i.test(content) && /curl|wget|fetch/i.test(content)) {
-            if (!/upload-artifact/i.test(content)) {
-              findings.push({
-                type: FINDING_TYPES.BEHAVIORAL_MEDIUM,
-                severity: SEVERITY.HIGH,
-                file: fullPath,
-                filename: entry.name,
-                category: 'EXFIL_ATTEMPT',
-                message: 'Potential secrets exfiltration in workflow',
-                indicators: ['EXFIL_ATTEMPT', 'CREDENTIAL_ACCESS'],
-              });
-            }
-          }
-        } catch (e) {
-          // Ignore read errors
         }
-      }
+      });
+      
+      await Promise.all(batchPromises);
     }
-  } catch (error) {
-    // Ignore errors
+    
+    currentLevel = nextLevel;
   }
   
   return findings;
 }
 
 /**
- * Scan system caches
+ * Scan .github directory for malicious workflows (async optimized)
  */
-function scanSystemCaches(options, dynamicIOCs) {
+async function scanGitHubDirAsync(githubPath, rootDir, verbose) {
+  const findings = [];
+  const workflowsPath = path.join(githubPath, 'workflows');
+  
+  try {
+    await fsp.access(workflowsPath);
+  } catch {
+    return findings;
+  }
+  
+  if (verbose) {
+    console.log(`${colors.dim}  Scanning workflows: ${workflowsPath}${colors.reset}`);
+  }
+  
+  let entries;
+  try {
+    entries = await fsp.readdir(workflowsPath, { withFileTypes: true });
+  } catch (error) {
+    return findings;
+  }
+  
+  // Filter to files only
+  const files = entries.filter(e => e.isFile());
+  
+  if (verbose) {
+    console.log(`${colors.dim}  Found ${files.length} workflow files${colors.reset}`);
+  }
+  
+  // Process YAML files in parallel
+  const yamlFiles = files.filter(e => YAML_FILE_REGEX.test(e.name));
+  
+  // Check malicious workflow names (sync, fast)
+  for (let i = 0; i < files.length; i++) {
+    const entry = files[i];
+    const fullPath = path.join(workflowsPath, entry.name);
+    incrementFilesScanned();
+    
+    const workflowMatch = checkMaliciousWorkflow(entry.name);
+    if (workflowMatch.match && !isLegitimateSecurityReference(fullPath)) {
+      if (verbose) {
+        console.log(`${colors.red}  [!] Malicious workflow: ${entry.name}${colors.reset}`);
+      }
+      findings.push({
+        type: FINDING_TYPES.MALICIOUS_WORKFLOW,
+        severity: SEVERITY.CRITICAL,
+        file: fullPath,
+        filename: entry.name,
+        matchType: workflowMatch.type,
+        message: `Malicious GitHub workflow detected: "${entry.name}"`,
+        indicators: ['MALICIOUS_WORKFLOW', 'PERSISTENCE'],
+      });
+    }
+  }
+  
+  // Analyze YAML content in parallel
+  const yamlPromises = yamlFiles.map(async (entry) => {
+    const fullPath = path.join(workflowsPath, entry.name);
+    
+    try {
+      const content = await fsp.readFile(fullPath, 'utf-8');
+      
+      // Check for self-hosted runner abuse (static patterns)
+      if (content.indexOf('self-hosted') !== -1) {
+        if ((content.indexOf('sha1hulud') !== -1 || content.indexOf('SHA1HULUD') !== -1 || 
+             content.indexOf('shai-hulud') !== -1 || content.indexOf('shai_hulud') !== -1) && 
+            !isLegitimateSecurityReference(content)) {
+          findings.push({
+            type: FINDING_TYPES.SUSPICIOUS_RUNNER,
+            severity: SEVERITY.CRITICAL,
+            file: fullPath,
+            filename: entry.name,
+            message: 'Suspicious self-hosted runner configuration (SHA1HULUD)',
+            indicators: ['SUSPICIOUS_RUNNER', 'SHA1HULUD', 'PERSISTENCE'],
+          });
+        }
+      }
+      
+      // Check for dynamic GitHub indicators from IOC feed
+      const ghIndicatorFindings = checkGitHubIndicators(content);
+      for (let j = 0; j < ghIndicatorFindings.length; j++) {
+        const ghf = ghIndicatorFindings[j];
+        if (!isLegitimateSecurityReference(content)) {
+          findings.push({
+            type: FINDING_TYPES.SUSPICIOUS_RUNNER,
+            severity: SEVERITY.CRITICAL,
+            file: fullPath,
+            filename: entry.name,
+            indicator: ghf.indicator,
+            message: ghf.message,
+            indicators: ['DYNAMIC_IOC', ghf.indicator.toUpperCase()],
+          });
+        }
+      }
+      
+      // Check for TruffleHog references (fast string check first)
+      if (content.indexOf('trufflehog') !== -1 || content.indexOf('TruffleHog') !== -1 || content.indexOf('Trufflehog') !== -1) {
+        findings.push({
+          type: FINDING_TYPES.BEHAVIORAL_HIGH,
+          severity: SEVERITY.CRITICAL,
+          file: fullPath,
+          filename: entry.name,
+          category: 'TRUFFLEHOG',
+          message: 'TruffleHog credential scanning detected in workflow',
+          indicators: ['TRUFFLEHOG', 'CREDENTIAL_THEFT'],
+        });
+      }
+      
+      // Check for secrets exfiltration
+      if (content.indexOf('secrets.') !== -1 && 
+          (content.indexOf('curl') !== -1 || content.indexOf('wget') !== -1 || content.indexOf('fetch') !== -1)) {
+        if (content.indexOf('upload-artifact') === -1) {
+          findings.push({
+            type: FINDING_TYPES.BEHAVIORAL_MEDIUM,
+            severity: SEVERITY.HIGH,
+            file: fullPath,
+            filename: entry.name,
+            category: 'EXFIL_ATTEMPT',
+            message: 'Potential secrets exfiltration in workflow',
+            indicators: ['EXFIL_ATTEMPT', 'CREDENTIAL_ACCESS'],
+          });
+        }
+      }
+    } catch (e) {
+      // Ignore read errors
+    }
+  });
+  
+  await Promise.all(yamlPromises);
+  
+  return findings;
+}
+
+/**
+ * Scan system caches (async)
+ */
+async function scanSystemCaches(options, iocData) {
   const { verbose } = options;
   const findings = [];
   
@@ -542,15 +879,17 @@ function scanSystemCaches(options, dynamicIOCs) {
     console.log(`\n${colors.bright}Scanning system caches...${colors.reset}`);
   }
   
-  for (const { path: cachePath, manager } of cachePaths) {
+  // Scan caches in parallel
+  const cachePromises = cachePaths.map(async ({ path: cachePath, manager }) => {
     if (verbose) {
       console.log(`  ${colors.dim}${manager}: ${cachePath}${colors.reset}`);
     }
     
-    const cacheFindings = scanDirectory(cachePath, { ...options, scanCache: true }, dynamicIOCs, cachePath);
+    const cacheFindings = await scanDirectory(cachePath, { ...options, scanCache: true }, iocData, cachePath);
     
     // Mark findings as cache infections
-    for (const finding of cacheFindings) {
+    for (let i = 0; i < cacheFindings.length; i++) {
+      const finding = cacheFindings[i];
       if (!finding.indicators.includes('CACHE_INFECTION')) {
         finding.indicators.push('CACHE_INFECTION');
       }
@@ -558,7 +897,14 @@ function scanSystemCaches(options, dynamicIOCs) {
       finding.cachePath = cachePath;
     }
     
-    findings.push(...cacheFindings);
+    return cacheFindings;
+  });
+  
+  const allCacheFindings = await Promise.all(cachePromises);
+  for (let i = 0; i < allCacheFindings.length; i++) {
+    for (let j = 0; j < allCacheFindings[i].length; j++) {
+      findings.push(allCacheFindings[i][j]);
+    }
   }
   
   return findings;
@@ -834,13 +1180,12 @@ async function main() {
     noColor: args.includes('--no-color'),
     noCache: args.includes('--no-cache'),
     fullScan: args.includes('--full-scan'),
-    deep: args.includes('--deep'),
+    deep: true, // always deep scan
     help: args.includes('-h') || args.includes('--help'),
   };
   
   // Parse depth option
-  const depthArg = args.find(a => a.startsWith('--depth='));
-  options.maxDepth = depthArg ? parseInt(depthArg.split('=')[1]) : RESOURCE_LIMITS.maxDepth;
+  options.maxDepth = Infinity;
   
   // Parse fail-on option
   const failOnArg = args.find(a => a.startsWith('--fail-on='));
@@ -903,13 +1248,26 @@ async function main() {
     console.log(`\n${colors.bright}Fetching IOC data...${colors.reset}`);
   }
   
-  const { packages: dynamicIOCs, results: iocResults } = await fetchAllIOCs({
+  const iocData = await fetchAllIOCs({
     noCache: options.noCache,
     verbose: options.verbose,
   });
   
+  // Initialize dynamic indicators from IOC data
+  initDynamicIndicators(iocData.indicators);
+  
   if (!options.quiet && !options.json && !options.sarif) {
-    console.log(`${colors.green}✓ Loaded ${dynamicIOCs.size + COMPROMISED_PACKAGES.length} total IOCs${colors.reset}`);
+    console.log(`${colors.green}✓ Loaded ${iocData.packages.size} total IOCs${colors.reset}`);
+    if (iocData.version) {
+      console.log(`${colors.dim}  Database version: ${iocData.version}${colors.reset}`);
+    }
+    if (iocData.lastUpdated) {
+      console.log(`${colors.dim}  Last updated: ${iocData.lastUpdated}${colors.reset}`);
+    }
+    if (iocData.indicators && Object.keys(iocData.indicators).length > 0) {
+      const indicatorCount = Object.keys(iocData.indicators).length;
+      console.log(`${colors.dim}  Indicator categories: ${indicatorCount}${colors.reset}`);
+    }
   }
   
   // Find all directories to scan
@@ -921,29 +1279,35 @@ async function main() {
     console.log(`\n${colors.bright}Found ${directoriesToScan.length} package(s) to scan${colors.reset}`);
   }
   
-  // Scan all directories
+  // Scan all directories in parallel
   const allFindings = [];
   
-  for (const dir of directoriesToScan) {
-    if (isShuttingDown) break;
-    
-    const findings = scanDirectory(dir, options, dynamicIOCs, dir);
-    allFindings.push(...findings);
+  // Process directories in parallel batches for maximum speed
+  const dirPromises = directoriesToScan.map(dir => scanDirectory(dir, options, iocData, dir));
+  const dirResults = await Promise.all(dirPromises);
+  for (let i = 0; i < dirResults.length; i++) {
+    for (let j = 0; j < dirResults[i].length; j++) {
+      allFindings.push(dirResults[i][j]);
+    }
   }
   
   // Scan system caches if requested
   if (options.fullScan && !isShuttingDown) {
-    const cacheFindings = scanSystemCaches(options, dynamicIOCs);
-    allFindings.push(...cacheFindings);
+    const cacheFindings = await scanSystemCaches(options, iocData);
+    for (let i = 0; i < cacheFindings.length; i++) {
+      allFindings.push(cacheFindings[i]);
+    }
   }
   
-  // Calculate summary
-  const summary = {
-    critical: allFindings.filter(f => f.severity === SEVERITY.CRITICAL).length,
-    high: allFindings.filter(f => f.severity === SEVERITY.HIGH).length,
-    medium: allFindings.filter(f => f.severity === SEVERITY.MEDIUM).length,
-    low: allFindings.filter(f => f.severity === SEVERITY.LOW).length,
-  };
+  // Calculate summary (single pass for efficiency)
+  const summary = { critical: 0, high: 0, medium: 0, low: 0 };
+  for (let i = 0; i < allFindings.length; i++) {
+    const severity = allFindings[i].severity;
+    if (severity === SEVERITY.CRITICAL) summary.critical++;
+    else if (severity === SEVERITY.HIGH) summary.high++;
+    else if (severity === SEVERITY.MEDIUM) summary.medium++;
+    else if (severity === SEVERITY.LOW) summary.low++;
+  }
   
   // Build results
   const results = {
@@ -951,8 +1315,10 @@ async function main() {
     scanStartTime,
     targetDirectory: targetDir,
     directoriesScanned: directoriesToScan,
-    iocSources: iocResults.sources,
-    totalIOCs: dynamicIOCs.size + COMPROMISED_PACKAGES.length,
+    iocSources: iocData.results.sources,
+    iocVersion: iocData.version,
+    iocLastUpdated: iocData.lastUpdated,
+    totalIOCs: iocData.packages.size,
     findings: allFindings,
     summary,
     scanDuration: Date.now() - scanStartTime,

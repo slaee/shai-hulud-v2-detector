@@ -5,8 +5,8 @@
 
 // Live IOC feed URLs
 const IOC_FEEDS = {
-  hemachandsai: 'https://raw.githubusercontent.com/nicolo-ribaudo/npm-malicious-packages-feed/main/packages.json',
-  wizResearch: 'https://raw.githubusercontent.com/wiz-sec-public/shai-hulud-iocs/main/iocs.json',
+  // Primary: gensecaihq authoritative compromised packages database
+  gensecaihq: 'https://raw.githubusercontent.com/gensecaihq/Shai-Hulud-2.0-Detector/main/compromised-packages.json',
   // Fallback to local if online feeds fail
 };
 
@@ -15,6 +15,7 @@ const FORENSIC_FILES = new Set([
   'setup_bun.js',
   'bun_environment.js',
   'truffleSecrets.json',
+  'trufflehog_output.json',
   'cloud.json',
   'contents.json',
   'environment.json',
@@ -30,6 +31,36 @@ const WILDCARD_FILE_PATTERNS = [
   /actionsSecrets/i,
   /shai[_-]?hulud/i,
   /sha1hulud/i,
+];
+
+// Legitimate security research references that should not trigger detections
+const LEGITIMATE_SECURITY_REFERENCES = [
+  /gensecaihq\/Shai-Hulud-2\.0-Detector[^\s]*/gi,
+  /shai-hulud-detector/gi,
+  /shai-hulud-2\.0-detector/gi,
+  /Shai-Hulud-2\.0-Detector/gi,
+  /"shai-hulud"/gi,
+  /detect\s+Shai-Hulud[^"']*/gi,
+  /Shai-Hulud[^"']*attack/gi,
+  /Shai-Hulud[^"']*detector/gi,
+  /Shai-Hulud[^"']*supply\s+chain/gi,
+  /DataDog\/indicators-of-compromise[^\s]*/gi,
+  /datadog\/indicators-of-compromise[^\s]*/gi,
+  /indicators-of-compromise\/.*shai-hulud[^\s]*/gi,
+  /wiz-sec\/[^\s]*shai[^\s]*/gi,
+  /AikidoSec\/[^\s]*shai[^\s]*/gi,
+  /aikido-security[^\s]*/gi,
+  /ReversingLabs\/[^\s]*/gi,
+  /socket\.dev\/[^\s]*/gi,
+  /StepSecurity\/[^\s]*/gi,
+  /helixguard[^\s]*/gi,
+  /securitylabs\.datadoghq\.com[^\s]*/gi,
+  /blog\.aikido\.(dev|io)[^\s]*/gi,
+  /wiz\.io\/blog[^\s]*/gi,
+  /socket\.dev\/blog[^\s]*/gi,
+  /security-research\/.*shai-hulud[^\s]*/gi,
+  /threat-intel\/.*shai-hulud[^\s]*/gi,
+  /ioc[-_]?database\/.*shai-hulud[^\s]*/gi,
 ];
 
 // Known malicious GitHub workflow files
@@ -49,7 +80,15 @@ const MALICIOUS_WORKFLOW_PATTERNS = [
 const KNOWN_MALICIOUS_HASHES = new Set([
   // setup_bun.js variants
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+  'a3894003ad1d293ba96d77881ccd2071446dc3f65f434669b49b3da92421901a',
   // Add more known hashes as they become available
+  // bun_environment.js variants
+  '62ee164b9b306250c1172583f138c9614139264f889fa99614903c12755468d0',
+  'cbb9bc5a8496243e02f3cc080efbe3e4a1430ba0671f2e43a202bf45b05479cd',
+  'f099c5d9ec417d4445a0328ac0ada9cde79fc37410914103ae9c609cbc0ee068',
+  'f1df4896244500671eb4aa63ebb48ea11cee196fafaa0e9874e17b24ac053c02',
+  '9d59fd0bcc14b671079824c704575f201b74276238dc07a9c12a93a84195648a',
+  'e0250076c1d2ac38777ea8f542431daf61fcbaab0ca9c196614b28065ef5b918'
 ]);
 
 // Behavioral indicators for install scripts
@@ -66,6 +105,10 @@ const BEHAVIORAL_INDICATORS = {
       /`wget\s/i,
       /bash\s+-c\s+["'].*curl/i,
       /bash\s+-c\s+["'].*wget/i,
+      /base64\s+(-{1,2})?d(ecode)?\b[^|]*\|\s*(ba)?sh/i,
+      /node\s+.*Buffer\.from\s*\([^)]+,\s*['"]base64['"]\)/i,
+      /node\s+(-e|--eval)\s+['"].*?(https?:|fetch\(|require\s*\(\s*['"]https?)/i,
+      /node\s+(-e|--eval)\s+[^|]*child_process/i,
       /node\s+-e\s+["'].*require\(['"]child_process['"]\)/i,
     ],
     OBFUSCATION: [
@@ -117,6 +160,7 @@ const BEHAVIORAL_INDICATORS = {
       /execSync\s*\(/,
       /spawnSync\s*\(/,
       /exec\s*\(\s*[`'"]/,
+      /node\s+(-e|--eval)\s+['"].*?\beval\s*\(/i,
     ],
     OBFUSCATION: [
       /Buffer\.from\s*\([^)]+,\s*['"]hex['"]\)/,
@@ -140,6 +184,9 @@ const BEHAVIORAL_INDICATORS = {
       /http:\/\/\d+\.\d+\.\d+\.\d+/,
       /http:\/\/[^/]+:\d+/,
       /\d+\.\d+\.\d+\.\d+:\d+/,
+    ],
+    AUTO_INSTALL: [
+      /npx\s+(-y|--yes)\s+\S+@\d/i,
     ],
     CREDENTIAL_ACCESS: [
       /process\.env\.NPM_TOKEN/i,
@@ -299,6 +346,7 @@ module.exports = {
   IOC_FEEDS,
   FORENSIC_FILES,
   WILDCARD_FILE_PATTERNS,
+  LEGITIMATE_SECURITY_REFERENCES,
   MALICIOUS_WORKFLOW_FILES,
   MALICIOUS_WORKFLOW_PATTERNS,
   KNOWN_MALICIOUS_HASHES,

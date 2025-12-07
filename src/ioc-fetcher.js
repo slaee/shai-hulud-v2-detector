@@ -13,60 +13,42 @@ const CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours cache TTL
 // IOC source URLs
 const IOC_SOURCES = [
   {
-    name: 'hemachandsai',
-    url: 'https://raw.githubusercontent.com/nicolo-ribaudo/npm-malicious-packages-feed/main/packages.json',
-    fallback: 'hemachandsai-packages.json',
-    parser: parseHemachandsaiFormat,
-  },
-  {
-    name: 'wiz-packages',
-    url: 'https://raw.githubusercontent.com/wiz-sec-public/shai-hulud-iocs/main/packages.json',
-    fallback: 'wiz-packages.json',
-    parser: parseWizFormat,
+    name: 'gensecaihq',
+    url: 'https://raw.githubusercontent.com/gensecaihq/Shai-Hulud-2.0-Detector/main/compromised-packages.json',
+    fallback: 'gensecaihq-packages.json',
+    parser: parseGensecaihqFormat,
   },
 ];
 
 /**
- * Parse Hemachandsai format packages
+ * Parse gensecaihq compromised-packages.json format
+ * Returns full data including packages, indicators, and metadata
  */
-function parseHemachandsaiFormat(data) {
-  const packages = new Set();
-  if (Array.isArray(data)) {
-    for (const item of data) {
-      if (item.name) packages.add(item.name);
-      if (item.package) packages.add(item.package);
-    }
-  } else if (data.packages) {
+function parseGensecaihqFormat(data) {
+  const packages = new Map(); // name -> {severity, affectedVersions}
+  const packageNames = new Set();
+  
+  if (data.packages && Array.isArray(data.packages)) {
     for (const pkg of data.packages) {
-      if (typeof pkg === 'string') packages.add(pkg);
-      else if (pkg.name) packages.add(pkg.name);
+      if (pkg.name) {
+        packageNames.add(pkg.name);
+        packages.set(pkg.name, {
+          severity: pkg.severity || 'critical',
+          affectedVersions: pkg.affectedVersions || [],
+        });
+      }
     }
   }
-  return packages;
-}
-
-/**
- * Parse Wiz Research format packages
- */
-function parseWizFormat(data) {
-  const packages = new Set();
-  if (Array.isArray(data)) {
-    for (const item of data) {
-      if (item.name) packages.add(item.name);
-      if (item.package) packages.add(item.package);
-    }
-  } else if (data.packages) {
-    for (const pkg of data.packages) {
-      if (typeof pkg === 'string') packages.add(pkg);
-      else if (pkg.name) packages.add(pkg.name);
-    }
-  } else if (data.compromised_packages) {
-    for (const pkg of data.compromised_packages) {
-      if (typeof pkg === 'string') packages.add(pkg);
-      else if (pkg.name) packages.add(pkg.name);
-    }
-  }
-  return packages;
+  
+  return {
+    packages: packageNames,
+    packageDetails: packages,
+    indicators: data.indicators || {},
+    attackInfo: data.attackInfo || {},
+    version: data.version || 'unknown',
+    lastUpdated: data.lastUpdated || null,
+    dataSource: data.dataSource || {},
+  };
 }
 
 /**
@@ -157,11 +139,18 @@ function isCacheValid(filename) {
 /**
  * Fetch all IOCs from all sources
  * @param {Object} options - Fetch options
- * @returns {Promise<Set>} Combined set of compromised packages
+ * @returns {Promise<Object>} Combined IOC data with packages, indicators, and metadata
  */
 async function fetchAllIOCs(options = {}) {
   const { noCache = false, verbose = false } = options;
   const allPackages = new Set();
+  const allPackageDetails = new Map();
+  let indicators = {};
+  let attackInfo = {};
+  let version = 'unknown';
+  let lastUpdated = null;
+  let dataSource = {};
+  
   const results = {
     sources: [],
     totalPackages: 0,
@@ -169,41 +158,41 @@ async function fetchAllIOCs(options = {}) {
   };
   
   for (const source of IOC_SOURCES) {
-    let packages = new Set();
+    let parsed = { packages: new Set(), packageDetails: new Map(), indicators: {}, attackInfo: {} };
     let fromCache = false;
     
     // Check cache first (unless bypassed)
     if (!noCache && isCacheValid(source.fallback)) {
       const cached = readFallback(source.fallback);
       if (cached) {
-        packages = source.parser(cached);
+        parsed = source.parser(cached);
         fromCache = true;
         if (verbose) {
-          console.log(`  [CACHE] ${source.name}: ${packages.size} packages`);
+          console.log(`  [CACHE] ${source.name}: ${parsed.packages.size} packages`);
         }
       }
     }
     
     // Fetch fresh if not cached
-    if (packages.size === 0) {
+    if (parsed.packages.size === 0) {
       try {
         if (verbose) {
           console.log(`  [FETCH] ${source.name}: ${source.url}`);
         }
         const data = await fetchUrl(source.url);
-        packages = source.parser(data);
+        parsed = source.parser(data);
         writeFallback(source.fallback, data);
         if (verbose) {
-          console.log(`  [OK] ${source.name}: ${packages.size} packages`);
+          console.log(`  [OK] ${source.name}: ${parsed.packages.size} packages`);
         }
       } catch (error) {
         // Try fallback
         const fallbackData = readFallback(source.fallback);
         if (fallbackData) {
-          packages = source.parser(fallbackData);
+          parsed = source.parser(fallbackData);
           fromCache = true;
           if (verbose) {
-            console.log(`  [FALLBACK] ${source.name}: ${packages.size} packages (${error.message})`);
+            console.log(`  [FALLBACK] ${source.name}: ${parsed.packages.size} packages (${error.message})`);
           }
         } else if (verbose) {
           console.log(`  [FAILED] ${source.name}: ${error.message}`);
@@ -211,21 +200,42 @@ async function fetchAllIOCs(options = {}) {
       }
     }
     
-    // Add to combined set
-    for (const pkg of packages) {
+    // Merge packages
+    for (const pkg of parsed.packages) {
       allPackages.add(pkg);
     }
+    for (const [name, details] of parsed.packageDetails) {
+      allPackageDetails.set(name, details);
+    }
+    
+    // Use indicators from authoritative source
+    if (parsed.indicators && Object.keys(parsed.indicators).length > 0) {
+      indicators = parsed.indicators;
+    }
+    if (parsed.attackInfo) attackInfo = parsed.attackInfo;
+    if (parsed.version) version = parsed.version;
+    if (parsed.lastUpdated) lastUpdated = parsed.lastUpdated;
+    if (parsed.dataSource) dataSource = parsed.dataSource;
     
     results.sources.push({
       name: source.name,
-      count: packages.size,
+      count: parsed.packages.size,
       fromCache,
     });
   }
   
   results.totalPackages = allPackages.size;
   
-  return { packages: allPackages, results };
+  return {
+    packages: allPackages,
+    packageDetails: allPackageDetails,
+    indicators,
+    attackInfo,
+    version,
+    lastUpdated,
+    dataSource,
+    results,
+  };
 }
 
 /**
@@ -238,9 +248,13 @@ async function updateFallbacks(verbose = true) {
     try {
       console.log(`Fetching ${source.name}...`);
       const data = await fetchUrl(source.url);
-      const packages = source.parser(data);
+      const parsed = source.parser(data);
       writeFallback(source.fallback, data);
-      console.log(`  ✓ Saved ${packages.size} packages to ${source.fallback}`);
+      console.log(`  ✓ Saved ${parsed.packages.size} packages to ${source.fallback}`);
+      if (parsed.indicators) {
+        const indicatorCount = Object.keys(parsed.indicators).length;
+        console.log(`  ✓ Loaded ${indicatorCount} indicator categories`);
+      }
     } catch (error) {
       console.log(`  ✗ Failed: ${error.message}`);
     }

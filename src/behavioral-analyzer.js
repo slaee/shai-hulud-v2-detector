@@ -9,7 +9,13 @@ const {
   DANGEROUS_LIFECYCLE_HOOKS,
   SEVERITY,
   FINDING_TYPES,
+  LEGITIMATE_SECURITY_REFERENCES,
 } = require('./ioc-data');
+
+// Allowlist security research references to avoid false positives
+function isLegitimateSecurityReference(text = '') {
+  return LEGITIMATE_SECURITY_REFERENCES.some(pattern => pattern.test(text));
+}
 
 /**
  * Check if script matches whitelist (safe scripts)
@@ -34,6 +40,7 @@ function analyzeScript(script, scriptName) {
   if (!script || typeof script !== 'string') return findings;
   
   const trimmed = script.trim();
+  const isLegitimate = isLegitimateSecurityReference(trimmed);
   
   // Skip empty scripts
   if (!trimmed) return findings;
@@ -47,6 +54,7 @@ function analyzeScript(script, scriptName) {
   for (const [category, patterns] of Object.entries(BEHAVIORAL_INDICATORS.HIGH_CONFIDENCE)) {
     for (const pattern of patterns) {
       if (pattern.test(trimmed)) {
+        if (category === 'SHAI_HULUD' && isLegitimate) continue;
         findings.push({
           type: FINDING_TYPES.BEHAVIORAL_HIGH,
           severity: SEVERITY.CRITICAL,
@@ -68,6 +76,7 @@ function analyzeScript(script, scriptName) {
     for (const [category, patterns] of Object.entries(BEHAVIORAL_INDICATORS.MEDIUM_CONFIDENCE)) {
       for (const pattern of patterns) {
         if (pattern.test(trimmed)) {
+          if (category === 'SHAI_HULUD' && isLegitimate) continue;
           findings.push({
             type: FINDING_TYPES.BEHAVIORAL_MEDIUM,
             severity: SEVERITY.HIGH,
@@ -125,6 +134,7 @@ function analyzeSourceFile(content, filePath) {
     for (const pattern of patterns) {
       const matches = content.match(pattern);
       if (matches) {
+        if (category === 'SHAI_HULUD' && isLegitimateSecurityReference(content)) continue;
         findings.push({
           type: FINDING_TYPES.BEHAVIORAL_HIGH,
           severity: SEVERITY.CRITICAL,
@@ -144,6 +154,7 @@ function analyzeSourceFile(content, filePath) {
     for (const pattern of patterns) {
       const matches = content.match(pattern);
       if (matches) {
+        if (category === 'SHAI_HULUD' && isLegitimateSecurityReference(content)) continue;
         findings.push({
           type: FINDING_TYPES.BEHAVIORAL_MEDIUM,
           severity: SEVERITY.HIGH,
